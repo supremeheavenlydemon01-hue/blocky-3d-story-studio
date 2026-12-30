@@ -48,7 +48,7 @@ jobs:
             echo "from=34" >> "$GITHUB_OUTPUT"
             echo "to=36" >> "$GITHUB_OUTPUT"
             echo "scale=0.5" >> "$GITHUB_OUTPUT"
-            echo "quality=0.8" >> "$GITHUB_OUTPUT"
+            echo "quality=0.3" >> "$GITHUB_OUTPUT"
             echo "output=james-reel-preview.mp4" >> "$GITHUB_OUTPUT"
           else
             echo "from=0" >> "$GITHUB_OUTPUT"
