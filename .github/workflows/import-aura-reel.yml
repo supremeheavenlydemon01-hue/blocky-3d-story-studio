@@ -23,11 +23,7 @@ jobs:
           test -n "$nested"
           unzip -o "$nested" -d /tmp/project
           cp -a /tmp/project/. .
-          render=$(find /tmp/wrapper -name render.yml -print -quit)
-          if [ -n "$render" ] && [ ! -f .github/workflows/render.yml ]; then
-            mkdir -p .github/workflows
-            cp "$render" .github/workflows/render.yml
-          fi
+          rm -f .github/workflows/render.yml
 
       - name: Commit extracted files
         run: |
