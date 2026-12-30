@@ -1,0 +1,40 @@
+
+name: Import Aura Reel ZIP
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import-zip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Extract ZIP files
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/wrapper /tmp/project
+          unzip -o files.zip -d /tmp/wrapper
+          nested=$(find /tmp/wrapper -name '*.zip' -print -quit)
+          test -n "$nested"
+          unzip -o "$nested" -d /tmp/project
+          cp -a /tmp/project/. .
+          render=$(find /tmp/wrapper -name render.yml -print -quit)
+          if [ -n "$render" ] && [ ! -f .github/workflows/render.yml ]; then
+            mkdir -p .github/workflows
+            cp "$render" .github/workflows/render.yml
+          fi
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Import Aura Reel project"
+            git push
+          fi
