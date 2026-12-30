@@ -1,0 +1,100 @@
+
+name: Render James reel
+
+on:
+  workflow_dispatch:
+    inputs:
+      render_mode:
+        description: Choose preview or full video
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - final
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    name: Render video
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Prepare 3D rendering engine
+        run: |
+          node setup.mjs
+
+      - name: Select render settings
+        id: settings
+        shell: bash
+        run: |
+          if [ "${{ inputs.render_mode }}" = "preview" ]; then
+            echo "from=34" >> "$GITHUB_OUTPUT"
+            echo "to=36" >> "$GITHUB_OUTPUT"
+            echo "scale=0.5" >> "$GITHUB_OUTPUT"
+            echo "quality=0.8" >> "$GITHUB_OUTPUT"
+            echo "output=james-reel-preview.mp4" >> "$GITHUB_OUTPUT"
+          else
+            echo "from=0" >> "$GITHUB_OUTPUT"
+            echo "to=70" >> "$GITHUB_OUTPUT"
+            echo "scale=1" >> "$GITHUB_OUTPUT"
+            echo "quality=1" >> "$GITHUB_OUTPUT"
+            echo "output=james-reel-final.mp4" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Render video frames
+        run: |
+          mkdir -p out
+          S="${{ steps.settings.outputs.scale }}" \
+          Q="${{ steps.settings.outputs.quality }}" \
+          M=./film_james.js \
+          node render.mjs video out/james-picture.mp4 2 \
+          "${{ steps.settings.outputs.from }}" \
+          "${{ steps.settings.outputs.to }}"
+
+      - name: Generate sound and music
+        run: |
+          node sound_james.mjs sound_james.json out/james-sound-full.wav
+
+      - name: Match audio to rendered section
+        run: |
+          FROM="${{ steps.settings.outputs.from }}"
+          TO="${{ steps.settings.outputs.to }}"
+          DURATION=$(awk -v a="$FROM" -v b="$TO" 'BEGIN {printf "%.3f", b-a}')
+
+          ffmpeg -y -ss "$FROM" \
+            -i out/james-sound-full.wav \
+            -t "$DURATION" \
+            -c:a pcm_s16le \
+            out/james-sound.wav
+
+      - name: Assemble final MP4
+        run: |
+          node finish.mjs \
+            out/james-picture.mp4 \
+            out/james-sound.wav \
+            "out/${{ steps.settings.outputs.output }}"
+
+      - name: Upload rendered video
+        uses: actions/upload-artifact@v4
+        with:
+          name: james-reel
+          path: out/${{ steps.settings.outputs.output }}
+          if-no-files-found: error
+          retention-days: 7
