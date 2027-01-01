@@ -10,6 +10,12 @@ jobs:
       - run: |
           git switch -c faster-reliable-render
           unzip -o james-reel-files.zip film.js render.mjs tools.mjs ffcheck.mjs
+          sha1sum -c <<'END'
+          31b777e370b68c0ef40089c0d897e52b5f56998d  film.js
+          b60d6144bf287fe116ccdb260073b0d42cef7141  render.mjs
+          8da382363f95c8fa99749bbdb6d0c879f0d2b4dc  tools.mjs
+          5441b4be9a8e3231b83281f36226281470e306c6  ffcheck.mjs
+          END
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
           git add film.js render.mjs tools.mjs ffcheck.mjs
