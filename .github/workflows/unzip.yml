@@ -1,0 +1,17 @@
+name: Unzip James files
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git switch -c faster-reliable-render
+          unzip -o james-reel-files.zip film.js render.mjs tools.mjs ffcheck.mjs
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add film.js render.mjs tools.mjs ffcheck.mjs
+          git commit -m "Add faster render files"
+          git push origin faster-reliable-render
