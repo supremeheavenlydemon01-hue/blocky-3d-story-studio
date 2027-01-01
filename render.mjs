@@ -5,9 +5,9 @@
 import http from "http";
 import fs from "fs";
 import path from "path";
-import { spawn, execFileSync } from "child_process";
+import { execFileSync } from "child_process";
 import pp from "puppeteer-core";
-import { ffmpeg, browser, gpuArgs } from "./tools.mjs";
+import { ffmpeg, ffRun, browser, gpuArgs } from "./tools.mjs";
 
 const [,, mode, out, ...r] = process.argv,
 root = process.cwd(),
@@ -32,9 +32,14 @@ const srv = http.createServer(async (q, s) => {
   if (q.method === "POST") {
     const b = [];
     for await (const c of q) b.push(c);
-    await sinks[u](Buffer.concat(b));
-    s.writeHead(200);
-    return s.end("ok");
+    try {
+      await sinks[u](Buffer.concat(b));
+      s.writeHead(200);
+      return s.end("ok");
+    } catch (e) {
+      s.writeHead(500);
+      return s.end(String(e.message ?? e));
+    }
   }
 
   console.log("NET GET", u);
@@ -133,11 +138,18 @@ const open = async () => {
 
   let nerr = 0;
 
-  p.on("console", m =>
-    (m.type() === "error" || m.text().startsWith("!")) &&
-    nerr++ < 4 &&
-    console.log("LOG", m.text().slice(0, 1800))
-  );
+  p.on("console", m => {
+    const text = m.text();
+
+    // A broken shader or lost GPU would give black frames: stop instead.
+    if (m.type() === "error" && /Shader Error|context lost/i.test(text)) {
+      console.log("FATAL", text.slice(0, 1800));
+      process.exit(1);
+    }
+
+    if ((m.type() === "error" || text.startsWith("!")) && nerr++ < 4)
+      console.log("LOG", text.slice(0, 1800));
+  });
 
   await files(p);
 
@@ -151,39 +163,24 @@ const open = async () => {
 
   up = true;
 
-  if (process.env.GPU) {
-    console.log(
-      "GPU",
-      await p.evaluate(() => {
-        const g = document.createElement("canvas").getContext("webgl2");
-        const e = g.getExtension("WEBGL_debug_renderer_info");
-        return g.getParameter(e.UNMASKED_RENDERER_WEBGL);
-      })
-    );
-  }
+  console.log("GPU", await p.evaluate(() => window.gpu()));
 
   return [b, p];
 };
 
 const enc = (o, ex = []) =>
-  spawn(
-    FF,
-    [
-      "-v", "error",
-      "-y",
-      "-f", "rawvideo",
-      "-pix_fmt", "rgba",
-      "-s", `${W}x${H}`,
-      "-r", String(FPS),
-      "-i", "-",
-      "-vf", "vflip,scale=out_color_matrix=bt709:out_range=tv",
-      ...ex,
-      o
-    ],
-    {
-      stdio: ["pipe", "inherit", "inherit"]
-    }
-  );
+  ffRun([
+    "-v", "error",
+    "-y",
+    "-f", "rawvideo",
+    "-pix_fmt", "rgba",
+    "-s", `${W}x${H}`,
+    "-r", String(FPS),
+    "-i", "-",
+    "-vf", "vflip,scale=out_color_matrix=bt709:out_range=tv",
+    ...ex,
+    o
+  ]);
 
 if (mode === "still") {
   const T = r.map(Number);
@@ -212,20 +209,10 @@ if (mode === "still") {
             ]
           );
 
-          f.stdin.end(d);
-          await new Promise(z => f.on("close", z));
+          await f.end(d);
         };
 
-        await p.evaluate(async (t, u) => {
-          try {
-            await window.shot(t, u);
-          } catch (e) {
-            console.error(
-              "SHOT " + t + " " +
-              String(e.stack).slice(0, 600)
-            );
-          }
-        }, t, u);
+        await p.evaluate((t, u) => window.shot(t, u), t, u);
 
         console.log(t, Date.now() - k + "ms");
       }
@@ -252,8 +239,9 @@ if (mode === "still") {
     }
   }
 
-  // Smaller batches allow browser workers to share the work.
-  const C = 6;
+  // Workers share the work in batches. Each jump to a new batch costs one
+  // extra warm-up frame, so batches are not too small.
+  const C = 24;
   const jobs = [];
 
   for (let a = A; a < Z; a += C) {
@@ -263,8 +251,14 @@ if (mode === "still") {
   const L = jobs.map(j => `${j[0]}.mp4`);
   let done = 0;
 
+  // Stage timing, for the video branch only.
+  const timing = !!process.env.PROFILE;
+  const stats = {};
+  let timed = 0;
+  const add = (name, ms) => stats[name] = (stats[name] ?? 0) + ms;
+
   await Promise.all(
-    Array.from({ length: n }, async () => {
+    Array.from({ length: n }, async (_, w) => {
       const [b, p] = await open();
 
       while (jobs.length) {
@@ -292,28 +286,43 @@ if (mode === "still") {
         );
 
         const u = `/v${a}`;
+        let writeMs = 0;
 
         sinks[u] = async d => {
-          if (!f.stdin.write(d)) {
-            await new Promise(s =>
-              f.stdin.once("drain", s)
-            );
-          }
+          const s0 = performance.now();
+          await f.write(d);
+          writeMs = performance.now() - s0;
         };
 
         for (let i = a; i < z; i++) {
-          await p.evaluate(
-            (t, u) => window.shot(t, u),
+          const s0 = performance.now();
+
+          const times = await p.evaluate(
+            (t, u, timing) => window.shot(t, u, timing),
             i / FPS,
-            u
+            u,
+            timing
           );
 
           done++;
+
+          if (timing) {
+            const total = performance.now() - s0;
+            times.ffmpegWrite = writeMs;
+            for (const [k, v] of Object.entries(times)) add(k, v);
+            add("total", total);
+            timed++;
+
+            console.log(
+              `FRAME ${i} worker ${w + 1} total=${total.toFixed(0)}ms ` +
+              Object.entries(times).map(([k, v]) => `${k}=${v.toFixed(0)}`).join(" ")
+            );
+          }
         }
 
-        f.stdin.end();
-
-        await new Promise(s => f.on("close", s));
+        const e0 = performance.now();
+        await f.end();
+        if (timing) add("ffmpegFlush", performance.now() - e0);
 
         fs.writeFileSync(`${tmp}/${a}.ok`, "");
 
@@ -331,6 +340,8 @@ if (mode === "still") {
     L.map(x => `file '${x}'`).join("\n")
   );
 
+  const c0 = performance.now();
+
   execFileSync(
     FF,
     [
@@ -342,6 +353,19 @@ if (mode === "still") {
       out
     ]
   );
+
+  if (timing && timed) {
+    console.log(`TIMING SUMMARY: ${timed} frames, ${n} workers`);
+    console.log("(ffmpegWrite is part of transfer; ffmpegFlush is per batch)");
+
+    for (const [k, v] of Object.entries(stats)) {
+      console.log(
+        `  ${k.padEnd(12)} total ${(v / 1000).toFixed(1)}s   per frame ${(v / timed).toFixed(0)}ms`
+      );
+    }
+
+    console.log(`  joinBatches  ${(performance.now() - c0).toFixed(0)}ms`);
+  }
 
   console.log(
     out,
