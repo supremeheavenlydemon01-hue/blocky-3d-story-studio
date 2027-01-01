@@ -1,0 +1,174 @@
+name: Render James reel
+
+on:
+  workflow_dispatch:
+    inputs:
+      render_mode:
+        description: Choose preview or full video
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - final
+      workers:
+        description: Browsers per machine
+        required: true
+        type: choice
+        default: "2"
+        options:
+          - "2"
+          - "1"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan pieces
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      from: ${{ steps.plan.outputs.from }}
+      to: ${{ steps.plan.outputs.to }}
+      frames: ${{ steps.plan.outputs.frames }}
+      scale: ${{ steps.plan.outputs.scale }}
+      quality: ${{ steps.plan.outputs.quality }}
+      output: ${{ steps.plan.outputs.output }}
+    steps:
+      - name: Select render settings
+        id: plan
+        env:
+          MODE: ${{ inputs.render_mode }}
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os
+          if os.environ["MODE"] == "preview":
+              start, end, size, scale, quality = 34, 36, 24, 0.5, 0.3
+              output = "james-reel-preview.mp4"
+          else:
+              start, end, size, scale, quality = 0, 70, 105, 1, 0.5
+              output = "james-reel-final.mp4"
+          first, last = start * 24, end * 24
+          pieces = [{"id": "%02d" % i, "from": "%.6f" % (a / 24), "to": "%.6f" % (min(a + size, last) / 24),
+                     "frames": min(a + size, last) - a}
+                    for i, a in enumerate(range(first, last, size))]
+          print("matrix=" + json.dumps({"include": pieces}))
+          print(f"from={start}\nto={end}\nframes={last - first}\nscale={scale}\nquality={quality}\noutput={output}")
+          PY
+
+  render:
+    name: Render piece ${{ matrix.id }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Prepare 3D rendering engine
+        run: |
+          node setup.mjs
+
+      - name: Render video frames
+        env:
+          S: ${{ needs.plan.outputs.scale }}
+          Q: ${{ needs.plan.outputs.quality }}
+          M: ./film_james.js
+          PROFILE: "1"
+        run: |
+          mkdir -p out
+          nproc
+          node render.mjs video out/piece-${{ matrix.id }}.mp4 ${{ inputs.workers }} ${{ matrix.from }} ${{ matrix.to }}
+          GOT=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 out/piece-${{ matrix.id }}.mp4)
+          echo "frames in piece: $GOT, expected: ${{ matrix.frames }}"
+          test "$GOT" -eq "${{ matrix.frames }}"
+
+      - name: Upload piece
+        uses: actions/upload-artifact@v4
+        with:
+          name: piece-${{ matrix.id }}
+          path: out/piece-${{ matrix.id }}.mp4
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    name: Join pieces and add sound
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Download pieces
+        uses: actions/download-artifact@v4
+        with:
+          pattern: piece-*
+          merge-multiple: true
+          path: out/pieces
+
+      - name: Join pieces
+        run: |
+          for f in out/pieces/piece-*.mp4; do echo "file 'pieces/$(basename "$f")'"; done > out/list.txt
+          cat out/list.txt
+          START=$(date +%s%3N)
+          ffmpeg -v error -y -f concat -safe 0 -i out/list.txt -c copy out/james-picture.mp4
+          echo "TIMING assembly $(( $(date +%s%3N) - START ))ms"
+          GOT=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 out/james-picture.mp4)
+          echo "frames joined: $GOT, expected: ${{ needs.plan.outputs.frames }}"
+          test "$GOT" -eq "${{ needs.plan.outputs.frames }}"
+
+      - name: Generate sound and music
+        run: |
+          node --import ./ffcheck.mjs sound_james.mjs sound_james.json out/james-sound-full.wav
+
+      - name: Match audio to rendered section
+        run: |
+          FROM="${{ needs.plan.outputs.from }}"
+          TO="${{ needs.plan.outputs.to }}"
+          DURATION=$(awk -v a="$FROM" -v b="$TO" 'BEGIN {printf "%.3f", b-a}')
+          ffmpeg -y -ss "$FROM" \
+            -i out/james-sound-full.wav \
+            -t "$DURATION" \
+            -c:a pcm_s16le \
+            out/james-sound.wav
+
+      - name: Assemble final MP4
+        run: |
+          node finish.mjs \
+            out/james-picture.mp4 \
+            out/james-sound.wav \
+            "out/${{ needs.plan.outputs.output }}"
+          ffprobe -v error -show_entries stream=codec_type,duration,nb_frames -of compact "out/${{ needs.plan.outputs.output }}"
+
+      - name: Upload rendered video
+        uses: actions/upload-artifact@v4
+        with:
+          name: james-reel
+          path: out/${{ needs.plan.outputs.output }}
+          if-no-files-found: error
+          retention-days: 7
